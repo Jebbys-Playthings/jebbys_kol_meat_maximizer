@@ -1,23 +1,28 @@
 /*
- * Jebby's Meat Maximizer
- * ======================
+ * Meatimizer (Jebby's Meat Maximizer)
+ * ===================================
  * Works out where your character is in Kingdom of Loathing, then:
  *   1. puts on the gear and familiar that give the most meat (KoLmafia's maximizer),
  *   2. scores every zone you can adventure in right now by expected meat per
  *      adventure (monster meat x your +meat%, plus what the item drops sell for),
- *   3. skips zones where you'd probably lose fights, and picks the best one,
- *   4. casts meat buff skills, and can use meat potions that pay for themselves,
- *   5. optionally farms that zone for as many adventures as you ask.
+ *   3. skips zones where you'd probably lose fights, picks the best one, and maps the
+ *      better zones you could farm with more stats or after unlocking them,
+ *   4. casts meat buff skills and runs free daily meat boosts (like the Island Arena
+ *      concert), and can use meat potions that pay for themselves,
+ *   5. optionally farms for as many adventures as you ask, switching to a better zone
+ *      as soon as one opens up or you get strong enough for it,
+ *   6. after farming, autosells junk drops and logs meat per adventure by zone.
+ * No-spend mode (on by default) makes sure nothing gets bought along the way.
  *
  * Usage (type in the gCLI):
- *   meatimizer          analyze, gear up, buff, pick the best zone (spends no turns)
+ *   meatimizer          analyze, gear up, buff, pick the best zone (spends no adventures)
  *   meatimizer report   analyze only; changes nothing
- *   meatimizer 50       do all of the above, then adventure 50 times there
- *   meatimizer all      ... use every adventure you have left
+ *   meatimizer 50       do all of the above, then farm for 50 adventures
+ *   meatimizer all      ... farm with every adventure you have left
+ *   meatimizer log      meat per adventure by zone from your past runs
  *   meatimizer help     list the settings
  *
  * Settings are ordinary KoLmafia properties, set with e.g. "set jmm_buffs = profitable".
- * Run "meatimizer help" to see them all.
  */
 script "meatimizer.ash";
 since r29000;
@@ -26,7 +31,8 @@ since r29000;
 // Settings
 // ------------------------------------------------------------------
 
-string BUFF_MODE;           // none, skills, profitable
+string BUFF_MODE;           // none, free, profitable
+boolean NO_SPEND;           // never buy anything
 int MAX_BUFF_PRICE;         // most we'll pay for one meat potion
 boolean VALUE_ITEMS;        // count the sale value of item drops
 boolean REFRESH_PRICES;     // look up stale mall prices for the best zones' drops
@@ -41,6 +47,11 @@ float MIN_HIT;              // minimum % chance to hit a zone's monsters
 float MAX_HP_LOSS;          // most % of max HP a fight may cost
 int ASSUMED_ROUNDS;         // rounds a typical fight lasts, for the HP estimate
 int SHOW_ROWS;              // rows in the ranking table
+boolean PIVOT;              // switch zones while farming
+int RECHECK_EVERY;          // adventures between zone re-checks
+float PIVOT_MARGIN;         // % better a zone must be before we switch to it
+string SELL_JUNK;           // aftercore, always, never
+boolean[string] KEEP_ITEMS; // never autosell these
 
 boolean REPORT_ONLY = false;
 float[item] VALUE_CACHE;
@@ -88,11 +99,13 @@ boolean[string] csv_set(string s) {
 }
 
 void load_settings() {
-	BUFF_MODE = jmm_get("buffs", "skills").to_lower_case();
-	if (!($strings[none, skills, profitable] contains BUFF_MODE)) {
-		print("jmm_buffs should be none, skills or profitable (it is '" + BUFF_MODE + "'). Using skills.", "orange");
-		BUFF_MODE = "skills";
+	BUFF_MODE = jmm_get("buffs", "free").to_lower_case();
+	if (BUFF_MODE == "skills") BUFF_MODE = "free";
+	if (!($strings[none, free, profitable] contains BUFF_MODE)) {
+		print("jmm_buffs should be none, free or profitable (it is '" + BUFF_MODE + "'). Using free.", "orange");
+		BUFF_MODE = "free";
 	}
+	NO_SPEND = jmm_bool("noSpend", true);
 	MAX_BUFF_PRICE = jmm_int("maxBuffPrice", 20000);
 	VALUE_ITEMS = jmm_bool("valueItems", true);
 	REFRESH_PRICES = jmm_bool("refreshPrices", true);
@@ -107,28 +120,45 @@ void load_settings() {
 	MAX_HP_LOSS = jmm_float("maxHpLossPct", 50.0);
 	ASSUMED_ROUNDS = max(1, jmm_int("assumedRounds", 4));
 	SHOW_ROWS = max(1, jmm_int("show", 10));
+	PIVOT = jmm_bool("pivot", true);
+	RECHECK_EVERY = max(1, jmm_int("recheckEvery", 25));
+	PIVOT_MARGIN = jmm_float("pivotMargin", 10.0);
+	SELL_JUNK = jmm_get("sellJunk", "aftercore").to_lower_case();
+	if (!($strings[aftercore, always, never] contains SELL_JUNK)) {
+		print("jmm_sellJunk should be aftercore, always or never (it is '" + SELL_JUNK + "'). Using aftercore.", "orange");
+		SELL_JUNK = "aftercore";
+	}
+	KEEP_ITEMS = csv_set(jmm_get("keepItems", ""));
 }
 
 void show_help() {
-	print_html("<b>Jebby's Meat Maximizer</b>");
+	print_html("<b>Meatimizer</b>");
 	print("Commands:");
-	print("  meatimizer          analyze, gear up, buff, pick the best zone (spends no turns)");
+	print("  meatimizer          analyze, gear up, buff, pick the best zone (spends no adventures)");
 	print("  meatimizer report   analyze only; changes nothing");
-	print("  meatimizer 50       gear up, buff, then adventure 50 times in the best zone");
-	print("  meatimizer all      ... use every adventure you have left");
+	print("  meatimizer 50       gear up, buff, then farm for 50 adventures");
+	print("  meatimizer all      ... farm with every adventure you have left");
+	print("  meatimizer log      meat per adventure by zone from your past runs");
 	print("");
-	print("Settings (set with: set jmm_NAME = VALUE):");
-	print("  jmm_buffs            none | skills | profitable   (default skills)");
-	print("                       skills casts meat buff skills (MP only). profitable also uses meat potions,");
-	print("                       buying them if needed, when they should earn back more than they cost.");
-	print("                       Potions are only used when you farm (a number or 'all').");
-	print("  jmm_maxBuffPrice     most meat to pay for one potion (default 20000)");
+	print("Settings (set with: set jmm_NAME = VALUE; clear with: set jmm_NAME =):");
+	print("  jmm_noSpend          true | false: never buy anything, and pause KoLmafia's automatic buying");
+	print("                       and your recovery script while meatimizer runs (default true)");
+	print("  jmm_buffs            none | free | profitable   (default free)");
+	print("                       free: cast meat buff skills and run free daily boosts (concert, fortune teller...).");
+	print("                       profitable: also use meat potions when they earn back more than they're worth");
+	print("                       (bought only when jmm_noSpend is false). Potions are only used when farming.");
+	print("  jmm_maxBuffPrice     most meat to pay for one potion when buying is allowed (default 20000)");
+	print("  jmm_pivot            true | false: switch to a better zone while farming (default true)");
+	print("  jmm_recheckEvery     adventures between zone re-checks; level-ups always re-check (default 25)");
+	print("  jmm_pivotMargin      % better a zone must be before switching to it (default 10)");
+	print("  jmm_sellJunk         aftercore | always | never: autosell junk drops after farming (default aftercore)");
+	print("  jmm_keepItems        comma-separated items never to autosell");
 	print("  jmm_valueItems       true | false: count item drops at sale value (default true)");
 	print("  jmm_refreshPrices    true | false: look up stale mall prices for top zones (default true)");
 	print("  jmm_mallValueFactor  share of mall price you expect to get when selling (default 0.9)");
 	print("  jmm_familiar         auto | keep | a familiar's name (default auto)");
 	print("  jmm_maximizerExtra   extra maximizer text, e.g. -offhand, +equip lucky gold ring");
-	print("  jmm_location         always farm this location (skip the ranking)");
+	print("  jmm_location         always farm this location (no ranking, no switching)");
 	print("  jmm_exclude          comma-separated locations never to pick");
 	print("  jmm_allow            comma-separated locations to consider despite the built-in skip list");
 	print("  jmm_includeUnderwater true | false (default false)");
@@ -159,6 +189,12 @@ string weight_string(float w) {
 	return to_string(whole) + "." + frac;
 }
 
+string first_word(string s) {
+	int i = index_of(s, " ");
+	if (i < 0) return s;
+	return substring(s, 0, i);
+}
+
 // KoLmafia's hit formula: 50% at even stats, +/- 100/18 % per point.
 float hit_pct(int attack, int defense) {
 	float p = 100.0 * (attack - defense) / 18.0 + 50.0;
@@ -167,11 +203,15 @@ float hit_pct(int attack, int defense) {
 	return p;
 }
 
-int attack_stat_value() {
-	int v = my_buffedstat(current_hit_stat());
+stat attack_stat() {
+	stat s = current_hit_stat();
 	// Pastamancers and Saucerors mostly kill with spells, which scale with Mysticality.
-	if (my_primestat() == $stat[mysticality]) v = max(v, my_buffedstat($stat[mysticality]));
-	return v;
+	if (my_primestat() == $stat[mysticality] && my_buffedstat($stat[mysticality]) > my_buffedstat(s)) s = $stat[mysticality];
+	return s;
+}
+
+int attack_stat_value() {
+	return my_buffedstat(attack_stat());
 }
 
 // What an item is worth to you: mall price where you can sell in the mall,
@@ -216,7 +256,7 @@ void show_status() {
 	else if (in_hardcore()) phase = "In a Hardcore run";
 	else phase = "In a Softcore run, still in Ronin";
 
-	print_html("<b>Jebby's Meat Maximizer</b>" + (REPORT_ONLY ? " (report only: nothing will change)" : ""));
+	print_html("<b>Meatimizer</b>" + (REPORT_ONLY ? " (report only: nothing will change)" : ""));
 	print("Where you're at: level " + my_level() + " " + my_class() + ", path: " + my_path() + ". " + phase + ".");
 	print("Adventures " + my_adventures() + " | Meat " + fmt0(my_meat()) + " | HP " + my_hp() + "/" + my_maxhp()
 		+ " | MP " + my_mp() + "/" + my_maxmp());
@@ -227,6 +267,8 @@ void show_status() {
 	if (!VALUE_ITEMS) print("Item drops are not being counted (jmm_valueItems = false).");
 	else if (can_interact()) print("You can use the mall, so item drops are valued at mall prices (junk at autosell).");
 	else print("No mall access yet, so item drops are valued at autosell prices.");
+	print("No-spend mode: " + (NO_SPEND ? "on, nothing will be bought" : "off") + " | Buffs: " + BUFF_MODE
+		+ " | Zone switching while farming: " + ((PIVOT && FORCED_LOCATION == "") ? "on" : "off"));
 }
 
 // ------------------------------------------------------------------
@@ -265,27 +307,37 @@ record loc_eval {
 	float items;        // sale value of drops per turn
 	float marg_item;    // value per turn of one more +1% item drop
 	float total;        // meat + items
+	float meat_pct;     // +meat% this was scored with
+	float item_pct;     // +item% this was scored with
+	float weight;       // +item weight the gear was tuned with
 	string problem;     // why it isn't safe to farm ("" if fine)
+	int need_attack;    // attack stat needed to hit everything reliably
+	int need_moxie;     // Moxie needed to keep fights within your HP budget
 };
 
 loc_eval evaluate(location l, float meat_pct, float item_pct) {
 	loc_eval e;
 	e.loc = l;
+	e.meat_pct = meat_pct;
+	e.item_pct = item_pct;
 	float meat_mult = max(0.0, 1.0 + meat_pct / 100.0);
 	float item_mult = max(0.0, 1.0 + item_pct / 100.0);
 	int atk_stat = attack_stat_value();
 	int moxie = my_buffedstat($stat[moxie]);
 	float hp_budget = my_maxhp() * MAX_HP_LOSS / 100.0;
+	float hit_margin = (MIN_HIT - 50.0) * 0.18;
 
 	foreach m, r in appearance_rates(l, true) {
-		if (m == $monster[none] || r <= 0) continue;
+		// Some quest zones report NaN rates, and ASH sorts NaN above every number,
+		// so insist on a real percentage.
+		if (m == $monster[none] || !(r > 0.0 && r <= 100.0)) continue;
 		float p = r / 100.0;
 		e.combat_pct += r;
 		e.base_meat += p * max(0, meat_drop(m));
 
 		if (VALUE_ITEMS) {
 			foreach i, d in item_drops_array(m) {
-				if (d.rate <= 0) continue;
+				if (!(d.rate > 0.0 && d.rate <= 100.0)) continue;
 				// pickpocket-only, conditional and accordion-steal drops aren't normal drops
 				if (d.type.contains_text("p") || d.type.contains_text("c") || d.type.contains_text("a")) continue;
 				float v = item_value(d.drop);
@@ -302,22 +354,48 @@ loc_eval evaluate(location l, float meat_pct, float item_pct) {
 			}
 		}
 
-		if (e.problem != "") continue;
 		if (m.boss) {
-			e.problem = "boss fight: " + m;
+			if (e.problem == "") e.problem = "boss fight: " + m;
 			continue;
 		}
-		float hit = hit_pct(atk_stat, monster_defense(m));
-		float evade = hit_pct(moxie, monster_attack(m));
-		float loss = (1.0 - evade / 100.0) * expected_damage(m) * ASSUMED_ROUNDS;
-		if (hit < MIN_HIT) e.problem = "hard to hit " + m + " (about " + round(hit) + "% to hit)";
-		else if (loss > hp_budget) e.problem = m + " hits hard (about " + round(loss) + " HP a fight)";
+		int def = monster_defense(m);
+		int atk = monster_attack(m);
+		e.need_attack = max(e.need_attack, ceil(def + hit_margin));
+		float dmg = expected_damage(m) * ASSUMED_ROUNDS;
+		if (dmg > hp_budget && dmg > 0) {
+			float evade_needed = 100.0 * (1.0 - hp_budget / dmg);
+			e.need_moxie = max(e.need_moxie, ceil(atk + (evade_needed - 50.0) * 0.18));
+		}
+		if (e.problem != "") continue;
+		float hit = hit_pct(atk_stat, def);
+		float evade = hit_pct(moxie, atk);
+		float loss = (1.0 - evade / 100.0) * dmg;
+		if (hit < MIN_HIT) e.problem = "you'd hit " + m + " only about " + round(hit) + "% of the time";
+		else if (loss > hp_budget) e.problem = m + " would cost you about " + round(loss) + " HP a fight";
 	}
 
 	e.meat = e.base_meat * meat_mult;
 	e.total = e.meat + e.items;
+	if (!(e.total >= 0.0 && e.total < 100000000.0)) e.total = 0.0;
 	if (e.combat_pct <= 0 && e.problem == "") e.problem = "no known fights";
 	return e;
+}
+
+// What you'd need to farm a zone safely, in words.
+string needs_text(loc_eval e) {
+	if (e.problem.starts_with("boss") || e.problem == "no known fights") return e.problem;
+	string out = "";
+	int atk_now = attack_stat_value();
+	if (e.need_attack > atk_now) {
+		out = "about " + e.need_attack + " " + attack_stat() + " (you have " + atk_now + ")";
+	}
+	int mox_now = my_buffedstat($stat[moxie]);
+	if (e.need_moxie > mox_now) {
+		if (out != "") out += " and ";
+		out += "about " + e.need_moxie + " Moxie or more HP (you have " + mox_now + " Moxie, " + my_maxhp() + " max HP)";
+	}
+	if (out == "") return e.problem;
+	return "needs " + out;
 }
 
 loc_eval[int] rank_locations(float meat_pct, float item_pct) {
@@ -341,9 +419,9 @@ boolean refresh_prices(loc_eval[int] ranked, int top) {
 		if (e.problem != "") continue;
 		n += 1;
 		foreach m, r in appearance_rates(e.loc, true) {
-			if (m == $monster[none] || r <= 0) continue;
+			if (m == $monster[none] || !(r > 0.0 && r <= 100.0)) continue;
 			foreach j, d in item_drops_array(m) {
-				if (d.rate <= 0 || !is_tradeable(d.drop)) continue;
+				if (!(d.rate > 0.0) || !is_tradeable(d.drop)) continue;
 				if (historical_price(d.drop) <= 0 || historical_age(d.drop) > 14.0) ids[d.drop.to_int()] = true;
 			}
 		}
@@ -428,6 +506,7 @@ string build_expr(float w, string fam) {
 }
 
 // Equip for real, or just simulate in report mode. Returns the resulting +meat% and +item%.
+// The maximizer only uses gear you already have when equipping, so this never buys anything.
 mod_pair run_maximizer(string expr) {
 	mod_pair out;
 	if (REPORT_ONLY) {
@@ -442,27 +521,93 @@ mod_pair run_maximizer(string expr) {
 	return out;
 }
 
+// Gear up for one zone (balancing +meat and +item for its drops) and score it again.
+loc_eval tune_for(loc_eval e) {
+	set_location(e.loc);
+	float w = item_weight_for(e);
+	mod_pair tuned = run_maximizer(build_expr(w, familiar_clause(w)));
+	loc_eval again = evaluate(e.loc, tuned.meat, tuned.item);
+	again.weight = w;
+	return again;
+}
+
+// The best zone that's still safe once you're geared for it. loc is none if there isn't one.
+loc_eval pick_best(loc_eval[int] ranked) {
+	loc_eval nothing;
+	int tries = 0;
+	foreach i, e in ranked {
+		if (e.problem != "") continue;
+		if (tries >= 5) break;
+		tries += 1;
+		loc_eval tuned = tune_for(e);
+		if (tuned.problem != "") {
+			print("With meat gear on, " + e.loc + " looks risky (" + tuned.problem + "). Trying the next zone.", "orange");
+			continue;
+		}
+		return tuned;
+	}
+	return nothing;
+}
+
 // ------------------------------------------------------------------
-// Buffs
+// No-spend mode
 // ------------------------------------------------------------------
+// KoLmafia's own HP/MP recovery buys restoratives only through the autoSatisfyWithNPCs
+// and autoSatisfyWithMall settings, and a recovery script can buy on its own. While
+// meatimizer runs in no-spend mode those are switched off; they're put back afterwards,
+// and on the next run if KoLmafia was closed mid-run.
+
+boolean[string] GUARDED_PREFS = $strings[autoSatisfyWithMall, autoSatisfyWithNPCs, recoveryScript];
+
+void restore_spending_prefs() {
+	if (get_property("jmm_guardActive") != "true") return;
+	foreach p in GUARDED_PREFS {
+		string saved = get_property("jmm_saved_" + p);
+		if (saved.starts_with("v:")) set_property(p, substring(saved, 2));
+		set_property("jmm_saved_" + p, "");
+	}
+	set_property("jmm_guardActive", "");
+}
+
+void suspend_spending_prefs() {
+	if (get_property("jmm_guardActive") == "true") return;
+	foreach p in GUARDED_PREFS set_property("jmm_saved_" + p, "v:" + get_property(p));
+	set_property("jmm_guardActive", "true");
+	set_property("autoSatisfyWithMall", "false");
+	set_property("autoSatisfyWithNPCs", "false");
+	string rs = get_property("recoveryScript");
+	if (rs != "") {
+		print("No-spend mode: pausing your recovery script (" + rs + ") while meatimizer runs, since it may buy restoratives. "
+			+ "KoLmafia's built-in recovery will heal you with what you have.", "gray");
+		set_property("recoveryScript", "");
+	}
+}
+
+// ------------------------------------------------------------------
+// Buffs and daily freebies
+// ------------------------------------------------------------------
+
+// Boost commands that cost nothing but a daily use.
+boolean[string] FREE_VERBS = $strings[concert, fortune, terminal, jukebox, styx, boombox, pool, photobooth, campaway, beach, monorail, telescope, spacegate, witchess];
 
 record buff_plan {
 	string display;
-	string kind;       // skill, item, other
+	string kind;       // skill, free, item, other
 	string command;
 	float score;       // maximizer score gained
 	float gain;        // extra meat-equivalent per adventure
 	int duration;
-	float cost;        // -1 if we can't price or buy it
+	boolean owned;     // for items: already in inventory
+	float cost;        // -1 if we can't (or won't) get it
 	float profit;      // over the turns it would last (or the turns you're farming)
 	skill sk;
 	item it;
 	effect eff;
 };
 
-buff_plan[int] plan_buffs(string expr, loc_eval e, float w, int planned_turns) {
+buff_plan[int] plan_buffs(string expr, loc_eval e, int planned_turns) {
 	buff_plan[int] out;
-	float vpp = value_per_point(e, w);
+	float vpp = value_per_point(e, e.weight);
 	// Only skills, usable items and "other" sources (never food, booze, spleen or wishes).
 	// equipScope 0 = speculate, don't change anything.
 	foreach i, rec in maximize(expr, MAX_BUFF_PRICE, 1, 0, "cast, usable, other") {
@@ -477,13 +622,18 @@ buff_plan[int] plan_buffs(string expr, loc_eval e, float w, int planned_turns) {
 		b.it = rec.item;
 		b.eff = rec.effect;
 		b.gain = rec.score * vpp;
+		string source = (rec.command != "") ? rec.command : b.display;
 		if (rec.skill != $skill[none] && rec.command.starts_with("cast")) {
 			b.kind = "skill";
 			b.duration = turns_per_cast(rec.skill);
-		} else if (rec.item != $item[none] && rec.command.contains_text("use ")) {
+		} else if (rec.item != $item[none] && source.contains_text("use ")) {
 			b.kind = "item";
 			b.duration = numeric_modifier(rec.item, "Effect Duration").to_int();
-			b.cost = (item_amount(rec.item) > 0) ? item_value(rec.item) : buy_cost(rec.item);
+			b.owned = item_amount(rec.item) > 0;
+			if (b.owned) b.cost = item_value(rec.item);
+			else b.cost = NO_SPEND ? -1.0 : buy_cost(rec.item);
+		} else if (FREE_VERBS contains first_word(source)) {
+			b.kind = "free";
 		} else {
 			b.kind = "other";
 		}
@@ -496,23 +646,21 @@ buff_plan[int] plan_buffs(string expr, loc_eval e, float w, int planned_turns) {
 	return out;
 }
 
-int apply_buffs(buff_plan[int] plans, boolean allow_spend) {
+int apply_buffs(buff_plan[int] plans, boolean farming) {
 	int applied = 0;
 	boolean[effect] done;
 	foreach i, b in plans {
-		if (b.command == "") continue;
+		if (b.command == "" || BUFF_MODE == "none") continue;
 		if (b.eff != $effect[none] && (done contains b.eff)) continue;
+		boolean ok = false;
 		if (b.kind == "skill") {
-			if (BUFF_MODE == "none") continue;
-			if (use_skill(1, b.sk)) {
-				applied += 1;
-				done[b.eff] = true;
-				TRACKED[b.eff] = true;
-			}
+			ok = use_skill(1, b.sk);
+		} else if (b.kind == "free") {
+			ok = cli_execute(b.command);
 		} else if (b.kind == "item") {
-			if (BUFF_MODE != "profitable" || !allow_spend || b.profit <= 0) continue;
+			if (BUFF_MODE != "profitable" || !farming || b.profit <= 0) continue;
 			if (item_amount(b.it) == 0) {
-				if (b.cost < 0) continue;
+				if (NO_SPEND || b.cost < 0) continue;
 				if (can_interact()) {
 					int bought = buy(1, b.it, MAX_BUFF_PRICE);
 				} else {
@@ -520,8 +668,11 @@ int apply_buffs(buff_plan[int] plans, boolean allow_spend) {
 				}
 				if (item_amount(b.it) == 0) continue;
 			}
-			if (use(1, b.it)) {
-				applied += 1;
+			ok = use(1, b.it);
+		}
+		if (ok) {
+			applied += 1;
+			if (b.eff != $effect[none]) {
 				done[b.eff] = true;
 				TRACKED[b.eff] = true;
 			}
@@ -543,10 +694,14 @@ void show_buff_plans(buff_plan[int] plans, boolean farming) {
 		shown += 1;
 		string cost = "-";
 		if (b.kind == "skill") cost = "MP";
+		else if (b.kind == "free") cost = "free";
 		else if (b.kind == "item") cost = (b.cost < 0) ? "?" : fmt0(b.cost);
 		string turns = (b.duration > 0) ? to_string(b.duration) : "?";
-		string profit = (b.kind == "other" || b.cost < 0) ? "?" : fmt0(b.profit);
-		string label = b.display + (b.command == "" ? " (not available now)" : "");
+		string profit = (b.kind == "item" && b.cost >= 0) ? fmt0(b.profit) : "?";
+		string label = b.display;
+		if (b.command == "") label += " (not available now)";
+		else if (b.kind == "item" && !b.owned && NO_SPEND) label += " (you'd have to buy it)";
+		else if (b.kind == "other") label += " (not run automatically)";
 		html += "<tr><td>" + label + "</td><td>" + fmt1(b.score) + "</td><td>" + turns + "</td><td>" + cost
 			+ "</td><td>" + profit + "</td></tr>";
 	}
@@ -556,18 +711,16 @@ void show_buff_plans(buff_plan[int] plans, boolean farming) {
 }
 
 // ------------------------------------------------------------------
-// Reporting
+// Ranking and the opportunity map
 // ------------------------------------------------------------------
 
 void show_ranking(loc_eval[int] ranked, float meat_pct, float item_pct) {
-	print_html("<b>Best meat zones you can reach now</b> (with +" + fmt1(meat_pct) + "% meat, +" + fmt1(item_pct) + "% item)");
+	print_html("<b>Best meat zones you can farm now</b> (with +" + fmt1(meat_pct) + "% meat, +" + fmt1(item_pct) + "% item)");
 	string html = "<table border=1 cellpadding=2><tr><th>#</th><th>Location</th><th>Fights %</th>"
 		+ "<th>Meat/adv</th><th>Drops/adv</th><th>Total/adv</th></tr>";
 	int shown = 0;
-	float best_safe = 0.0;
 	foreach i, e in ranked {
 		if (e.problem != "") continue;
-		if (shown == 0) best_safe = e.total;
 		shown += 1;
 		if (shown > SHOW_ROWS) break;
 		html += "<tr><td>" + shown + "</td><td>" + e.loc + "</td><td>" + fmt0(e.combat_pct) + "</td><td>"
@@ -575,36 +728,308 @@ void show_ranking(loc_eval[int] ranked, float meat_pct, float item_pct) {
 	}
 	if (shown == 0) html += "<tr><td colspan=6>No zone you can reach looks safe to farm.</td></tr>";
 	print_html(html + "</table>");
+}
 
+// Good meat zones that open through quests or items, and how to open them.
+string[location] unlock_hints() {
+	string[location] h;
+	string hidden = "opens during the level 11 Hidden City quest";
+	string castle = "opens as you climb the Giant's Castle in the level 10 quest";
+	h[$location[Barf Mountain]] = "needs Dinseylandfill access (the airport charter, or a one-day ticket to Dinseylandfill)";
+	h[$location[Sloppy Seconds Diner]] = "needs Spring Break Beach access (the airport charter, or a one-day ticket to Spring Break Beach)";
+	h[$location[Kokomo Resort]] = "needs the Tropical Contact High effect";
+	h[$location[The Hidden Office Building]] = hidden;
+	h[$location[The Hidden Hospital]] = hidden;
+	h[$location[The Hidden Apartment Building]] = hidden;
+	h[$location[The Hidden Bowling Alley]] = hidden;
+	h[$location[The Castle in the Clouds in the Sky (Basement)]] = castle;
+	h[$location[The Castle in the Clouds in the Sky (Ground Floor)]] = castle;
+	h[$location[The Castle in the Clouds in the Sky (Top Floor)]] = castle;
+	h[$location[The Icy Peak]] = "opens after the Trapper's level 8 quest, and needs at least 1 level of cold resistance";
+	h[$location[Belowdecks]] = "opens after you finish the pirate quest on the Mysterious Island";
+	h[$location[The Neverending Party]] = "needs the Neverending Party (an Item of the Month)";
+	h[$location[Cobb's Knob Treasury]] = "opens with Cobb's Knob in the level 5 quest";
+	return h;
+}
+
+// Zones that would beat your current best: ones you can reach but aren't strong enough
+// for yet (with the stats you'd need), and good ones you haven't unlocked.
+void show_opportunities(loc_eval[int] ranked, float meat_pct, float item_pct, float best_total) {
 	int listed = 0;
 	foreach i, e in ranked {
-		if (e.problem == "") continue;
-		if (shown > 0 && e.total <= best_safe) break;
-		if (listed >= 5) break;
-		if (listed == 0) print("Better zones you can reach but probably can't farm safely yet:");
+		if (e.problem == "" || e.total <= best_total) continue;
+		if (listed >= 6) break;
+		if (listed == 0) print_html("<b>Better zones you can reach once you're stronger:</b>");
 		listed += 1;
-		print("  " + e.loc + ": about " + fmt0(e.total) + " per adventure, but " + e.problem, "gray");
+		print("  " + e.loc + ": about " + fmt0(e.total) + " per adventure; " + needs_text(e) + ".", "gray");
 	}
-}
 
-void show_unlock_hints(float meat_pct, float item_pct, float best_total) {
-	string[location] hints;
-	hints[$location[Barf Mountain]] = "needs Dinseylandfill access (the airport charter, or a one-day ticket to Dinseylandfill)";
-	hints[$location[The Castle in the Clouds in the Sky (Top Floor)]] = "opens as you climb the Giant's Castle in the level 10 quest";
-	hints[$location[Cobb's Knob Treasury]] = "opens with Cobb's Knob in the level 5 quest";
-	foreach l, how in hints {
+	loc_eval[int] locked;
+	string[location] hints = unlock_hints();
+	foreach l in hints {
 		if (can_adventure(l)) continue;
 		loc_eval e = evaluate(l, meat_pct, item_pct);
-		if (e.total <= best_total) continue;
-		string tip = "Tip: " + l + " would give about " + fmt0(e.total) + " per adventure with this gear. It " + how + ".";
-		if (e.problem != "") tip += " You'd also need stronger stats there (" + e.problem + ").";
-		print(tip, "blue");
+		if (e.total > best_total) locked[count(locked)] = e;
 	}
+	sort locked by -value.total;
+	foreach i, e in locked {
+		if (i >= 8) break;
+		if (i == 0) print_html("<b>Better zones you haven't unlocked yet:</b>");
+		string line = "  " + e.loc + ": about " + fmt0(e.total) + " per adventure. It " + hints[e.loc] + ".";
+		if (e.problem != "") line += " Once it's open, it " + needs_text(e) + ".";
+		print(line, "gray");
+	}
+
+	if (PIVOT && FORCED_LOCATION == "" && (listed + count(locked)) > 0)
+		print("While farming, meatimizer re-checks zones every " + RECHECK_EVERY + " adventures and on every level-up, "
+			+ "and switches to a better one as soon as you can farm it.", "gray");
 }
 
 // ------------------------------------------------------------------
-// Farming
+// Session log
 // ------------------------------------------------------------------
+
+record log_row {
+	string when;
+	string zone;
+	int advs;
+	int meat;
+	float drops;
+	float meat_pct;
+};
+
+record zone_sum {
+	string zone;
+	int runs;
+	int advs;
+	int meat;
+	float drops;
+};
+
+log_row[int] SEGMENTS;      // one row per zone farmed this run
+location SEG_LOC;
+int SEG_START_MEAT;
+int SEG_START_TURN;
+int[item] SEG_START_INV;
+
+string log_file() {
+	return "meatimizer_log_" + my_name().to_lower_case() + ".txt";
+}
+
+float inventory_gain_value(int[item] before) {
+	float v = 0.0;
+	foreach it, n in get_inventory() {
+		int had = (before contains it) ? before[it] : 0;
+		if (n > had) v += (n - had) * item_value(it);
+	}
+	return v;
+}
+
+void segment_begin(location l) {
+	SEG_LOC = l;
+	SEG_START_MEAT = my_meat();
+	SEG_START_TURN = my_turncount();
+	SEG_START_INV = get_inventory();
+}
+
+void segment_end() {
+	log_row r;
+	r.when = now_to_string("yyyy-MM-dd HH:mm");
+	r.zone = SEG_LOC.to_string();
+	r.advs = my_turncount() - SEG_START_TURN;
+	r.meat = my_meat() - SEG_START_MEAT;
+	r.drops = inventory_gain_value(SEG_START_INV);
+	r.meat_pct = numeric_modifier("Meat Drop");
+	if (r.advs > 0) SEGMENTS[count(SEGMENTS)] = r;
+}
+
+void show_run_summary() {
+	if (count(SEGMENTS) == 0) {
+		print("No adventures were spent.");
+		return;
+	}
+	string html = "<table border=1 cellpadding=2><tr><th>Zone</th><th>Adventures</th><th>Meat</th><th>Meat/adv</th>"
+		+ "<th>Drops value</th><th>Total/adv</th></tr>";
+	int ta = 0;
+	int tm = 0;
+	float td = 0.0;
+	foreach i, s in SEGMENTS {
+		html += "<tr><td>" + s.zone + "</td><td>" + s.advs + "</td><td>" + fmt0(s.meat) + "</td><td>"
+			+ fmt0(to_float(s.meat) / s.advs) + "</td><td>" + fmt0(s.drops) + "</td><td><b>"
+			+ fmt0((s.meat + s.drops) / s.advs) + "</b></td></tr>";
+		ta += s.advs;
+		tm += s.meat;
+		td += s.drops;
+	}
+	if (count(SEGMENTS) > 1) {
+		html += "<tr><td><b>All zones</b></td><td>" + ta + "</td><td>" + fmt0(tm) + "</td><td>" + fmt0(to_float(tm) / ta)
+			+ "</td><td>" + fmt0(td) + "</td><td><b>" + fmt0((tm + td) / ta) + "</b></td></tr>";
+	}
+	print_html("<b>Farming done.</b>");
+	print_html(html + "</table>");
+	print("Meat is what you have in hand (after any healing costs). Drops value is what the items you picked up sell for.");
+}
+
+void save_log() {
+	if (count(SEGMENTS) == 0) return;
+	log_row[int] rows;
+	boolean had_file = file_to_map(log_file(), rows);
+	foreach i, s in SEGMENTS rows[count(rows)] = s;
+	if (!map_to_file(rows, log_file())) print("Couldn't write the meatimizer log file.", "orange");
+}
+
+void show_log() {
+	log_row[int] rows;
+	if (!file_to_map(log_file(), rows) || count(rows) == 0) {
+		print("No runs logged yet. Farm with 'meatimizer 50' (or any number) and the results are saved here.");
+		return;
+	}
+	zone_sum[string] by_zone;
+	foreach i, r in rows {
+		if (!(by_zone contains r.zone)) {
+			zone_sum fresh;
+			fresh.zone = r.zone;
+			by_zone[r.zone] = fresh;
+		}
+		by_zone[r.zone].runs += 1;
+		by_zone[r.zone].advs += r.advs;
+		by_zone[r.zone].meat += r.meat;
+		by_zone[r.zone].drops += r.drops;
+	}
+	zone_sum[int] list;
+	foreach z, s in by_zone {
+		if (s.advs > 0) list[count(list)] = s;
+	}
+	sort list by -(value.meat + value.drops) / value.advs;
+
+	print_html("<b>Meat per adventure by zone</b> (all logged runs)");
+	string html = "<table border=1 cellpadding=2><tr><th>Zone</th><th>Runs</th><th>Adventures</th><th>Meat/adv</th>"
+		+ "<th>Drops/adv</th><th>Total/adv</th></tr>";
+	foreach i, s in list {
+		html += "<tr><td>" + s.zone + "</td><td>" + s.runs + "</td><td>" + s.advs + "</td><td>"
+			+ fmt0(to_float(s.meat) / s.advs) + "</td><td>" + fmt0(s.drops / s.advs) + "</td><td><b>"
+			+ fmt0((s.meat + s.drops) / s.advs) + "</b></td></tr>";
+	}
+	print_html(html + "</table>");
+
+	print_html("<b>Most recent runs</b>");
+	html = "<table border=1 cellpadding=2><tr><th>When</th><th>Zone</th><th>Adventures</th><th>+Meat%</th>"
+		+ "<th>Meat/adv</th><th>Total/adv</th></tr>";
+	int first = max(0, count(rows) - 10);
+	for i from count(rows) - 1 downto first {
+		log_row r = rows[i];
+		if (r.advs <= 0) continue;
+		html += "<tr><td>" + r.when + "</td><td>" + r.zone + "</td><td>" + r.advs + "</td><td>" + fmt0(r.meat_pct)
+			+ "</td><td>" + fmt0(to_float(r.meat) / r.advs) + "</td><td>" + fmt0((r.meat + r.drops) / r.advs) + "</td></tr>";
+	}
+	print_html(html + "</table>");
+	print("The log is saved in KoLmafia's data folder as " + log_file() + ".", "gray");
+}
+
+// ------------------------------------------------------------------
+// Selling junk drops
+// ------------------------------------------------------------------
+
+// Junk: something that only sells for its autosell price anyway.
+boolean is_junk(item it) {
+	int auto_price = autosell_price(it);
+	if (auto_price <= 0) return false;
+	if (KEEP_ITEMS contains it.to_string().to_lower_case()) return false;
+	// Never sell gear that helps farming.
+	if (numeric_modifier(it, "Meat Drop") > 0 || numeric_modifier(it, "Item Drop") > 0) return false;
+	if (can_interact() && is_tradeable(it)) {
+		int p = historical_price(it);
+		if (p <= 0) p = mall_price(it);
+		return p > 0 && p <= max(100, 2 * auto_price);
+	}
+	// No mall price to go on: only sell plain items, never anything you could eat, drink, use or wear.
+	return item_type(it) == "";
+}
+
+void sell_junk(int[item] before) {
+	if (SELL_JUNK == "never") return;
+	if (SELL_JUNK == "aftercore" && !in_aftercore()) {
+		print("Not autoselling drops mid-run (jmm_sellJunk = aftercore).", "gray");
+		return;
+	}
+	int[item] sell;
+	string keep = "";
+	int kept = 0;
+	foreach it, n in get_inventory() {
+		int had = (before contains it) ? before[it] : 0;
+		int gained = n - had;
+		if (gained <= 0) continue;
+		if (is_junk(it)) {
+			sell[it] = gained;
+		} else if (is_tradeable(it) && item_value(it) >= 500 && kept < 8) {
+			kept += 1;
+			keep += (keep == "" ? "" : ", ") + it + " x" + gained + " (~" + fmt0(item_value(it)) + " each)";
+		}
+	}
+	if (count(sell) > 0) {
+		int meat_before = my_meat();
+		int pieces = 0;
+		batch_open();
+		foreach it, n in sell {
+			boolean queued = autosell(n, it);
+			pieces += n;
+		}
+		boolean sold = batch_close();
+		print("Autosold " + pieces + " junk item(s) for " + fmt0(my_meat() - meat_before) + " meat.", "blue");
+	} else {
+		print("No junk drops to autosell.");
+	}
+	if (keep != "") print("Kept these to sell in the mall: " + keep + ".", "gray");
+}
+
+// ------------------------------------------------------------------
+// Farming, with zone switching
+// ------------------------------------------------------------------
+
+boolean[location] REACHABLE_AT_START;
+boolean[location] UNSAFE_AT_START;
+
+void remember_start(loc_eval[int] ranked) {
+	foreach i, e in ranked {
+		REACHABLE_AT_START[e.loc] = true;
+		if (e.problem != "") UNSAFE_AT_START[e.loc] = true;
+	}
+}
+
+// Re-rank zones with your current gear and stats. Returns the zone to farm next:
+// the current one, a better one (already geared for), or none if there's nowhere to go.
+loc_eval consider_pivot(loc_eval cur) {
+	float mp = numeric_modifier("Meat Drop");
+	float ip = numeric_modifier("Item Drop");
+	loc_eval now = evaluate(cur.loc, mp, ip);
+	now.weight = cur.weight;
+	boolean can_stay = can_adventure(cur.loc);
+	boolean cur_ok = can_stay && now.problem == "";
+	float bar = cur_ok ? now.total * (1.0 + PIVOT_MARGIN / 100.0) : 0.0;
+
+	int tries = 0;
+	foreach i, e in rank_locations(mp, ip) {
+		if (e.problem != "" || e.loc == cur.loc) continue;
+		if (e.total <= bar) break;
+		if (tries >= 3) break;
+		tries += 1;
+		loc_eval tuned = tune_for(e);
+		if (tuned.problem != "" || tuned.total <= bar) continue;
+		string why = "it's worth more now";
+		if (!(REACHABLE_AT_START contains e.loc)) why = "it just opened up";
+		else if (UNSAFE_AT_START contains e.loc) why = "you're strong enough for it now";
+		print_html("<b>Switching zones:</b> " + cur.loc + " to " + e.loc + ", because " + why + ". About "
+			+ fmt0(tuned.total) + " per adventure, up from " + fmt0(now.total) + ".");
+		return tuned;
+	}
+
+	if (!can_stay) {
+		loc_eval nothing;
+		return nothing;
+	}
+	if (tries > 0) return tune_for(now);   // we tried other gear; put yours back for this zone
+	return now;
+}
 
 boolean can_farm_now() {
 	if (my_adventures() <= 0) {
@@ -634,12 +1059,18 @@ int turns_until_rebuff(int cap) {
 	return max(1, s);
 }
 
-void farm(loc_eval best, int turns, string expr, float w) {
-	int start_meat = my_meat();
-	int start_turns = my_turncount();
+void farm(loc_eval start, int turns) {
+	int[item] run_start_inv = get_inventory();
+	clear(SEGMENTS);
+	loc_eval cur = start;
 	int spent = 0;
 	int stalls = 0;
-	print("Farming " + best.loc + " for " + turns + " adventure(s)...", "blue");
+	int last_check = 0;
+	int last_level = my_level();
+	boolean can_pivot = PIVOT && FORCED_LOCATION == "";
+	boolean warned_risky = false;
+	print("Farming for " + turns + " adventure(s), starting at " + cur.loc + "...", "blue");
+	segment_begin(cur.loc);
 
 	while (spent < turns) {
 		if (my_adventures() <= 0) {
@@ -654,20 +1085,52 @@ void farm(loc_eval best, int turns, string expr, float w) {
 			print("You got Beaten Up; stopping so you can recover. Try raising your stats or a safer zone.", "red");
 			break;
 		}
+
+		boolean leveled = my_level() != last_level;
+		if (can_pivot && (leveled || spent - last_check >= RECHECK_EVERY || !can_adventure(cur.loc))) {
+			if (leveled) print("Level " + my_level() + "! Re-checking zones...", "blue");
+			last_check = spent;
+			last_level = my_level();
+			loc_eval next = consider_pivot(cur);
+			if (next.loc == $location[none]) {
+				print("You can't adventure at " + cur.loc + " any more, and no other zone looks safe. Stopping.", "red");
+				break;
+			}
+			if (next.loc != cur.loc) {
+				segment_end();
+				segment_begin(next.loc);
+				if (BUFF_MODE != "none") apply_buffs(plan_buffs(build_expr(next.weight, ""), next, turns - spent), true);
+			} else if (next.problem != "" && !warned_risky) {
+				print("Heads up: " + cur.loc + " now looks risky (" + next.problem + "), and nothing better is safe. Carrying on.", "orange");
+				warned_risky = true;
+			}
+			cur = next;
+		} else if (!can_adventure(cur.loc)) {
+			print("You can't adventure at " + cur.loc + " any more. Stopping.", "red");
+			break;
+		}
+
 		if (BUFF_MODE != "none" && needs_rebuff()) {
 			effect[int] expired;
 			foreach e in TRACKED {
 				if (have_effect(e) <= 0) expired[count(expired)] = e;
 			}
 			foreach i, e in expired remove TRACKED[e];
-			apply_buffs(plan_buffs(expr, best, w, turns - spent), true);
+			apply_buffs(plan_buffs(build_expr(cur.weight, ""), cur, turns - spent), true);
 		}
 
 		int chunk = min(turns - spent, turns_until_rebuff(10));
+		if (can_pivot) chunk = min(chunk, max(1, RECHECK_EVERY - (spent - last_check)));
 		int before = my_turncount();
-		boolean ok = adventure(chunk, best.loc);
+		int meat_before = my_meat();
+		boolean ok = adventure(chunk, cur.loc);
 		int used = my_turncount() - before;
 		spent += used;
+		if (NO_SPEND && my_meat() < meat_before) {
+			print("No-spend mode: your meat went down by " + fmt0(meat_before - my_meat()) + " over the last "
+				+ used + " adventure(s), so something was bought. Stopping. Check your HP/MP recovery settings.", "red");
+			break;
+		}
 		if (!ok) {
 			print("KoLmafia stopped adventuring (a choice it couldn't handle, a fight it couldn't finish, or a recovery problem). Check the session log.", "red");
 			break;
@@ -683,47 +1146,17 @@ void farm(loc_eval best, int turns, string expr, float w) {
 		}
 	}
 
-	int gained = my_meat() - start_meat;
-	int used_total = my_turncount() - start_turns;
-	print_html("<b>Farming done.</b> " + used_total + " adventure(s) at " + best.loc + ", meat change "
-		+ fmt0(gained) + (used_total > 0 ? " (" + fmt0(to_float(gained) / used_total) + " per adventure)" : "") + ".");
-	print("That's meat in hand only. Item drops are extra: sell them in the mall, or autosell them.");
+	segment_end();
+	show_run_summary();
+	sell_junk(run_start_inv);
+	save_log();
 }
 
 // ------------------------------------------------------------------
 // Main
 // ------------------------------------------------------------------
 
-void main(string ... args) {
-	string cmd = "";
-	foreach i, a in args cmd = cmd + (cmd == "" ? "" : " ") + a;
-	cmd = jmm_trim(cmd).to_lower_case();
-
-	string mode = "plan";
-	int turns = 0;
-	if (cmd == "help" || cmd == "?") {
-		load_settings();
-		show_help();
-		return;
-	}
-	if (cmd == "" || cmd == "plan") {
-		mode = "plan";
-	} else if ($strings[report, sim, check, dry] contains cmd) {
-		mode = "report";
-	} else if (cmd == "all") {
-		mode = "run";
-		turns = my_adventures();
-	} else if (is_integer(cmd)) {
-		turns = cmd.to_int();
-		mode = (turns > 0) ? "run" : "plan";
-	} else {
-		print("I don't understand '" + cmd + "'.", "red");
-		show_help();
-		return;
-	}
-
-	REPORT_ONLY = (mode == "report");
-	load_settings();
+void run_meatimizer(string mode, int turns) {
 	show_status();
 	location start_location = my_location();
 
@@ -745,13 +1178,12 @@ void main(string ... args) {
 	if (VALUE_ITEMS && REFRESH_PRICES && can_interact()) {
 		if (refresh_prices(ranked, 8)) ranked = rank_locations(mods.meat, mods.item);
 	}
+	remember_start(ranked);
 	show_ranking(ranked, mods.meat, mods.item);
 
 	// 3. Pick a zone, then re-tune gear for it (some zones reward +item too).
 	print("Step 3: tuning gear for the best zone...", "blue");
 	loc_eval best;
-	boolean found = false;
-	float best_w = 0.0;
 	if (FORCED_LOCATION != "") {
 		location fl = to_location(FORCED_LOCATION);
 		if (fl == $location[none]) {
@@ -762,60 +1194,39 @@ void main(string ... args) {
 			print("jmm_location is " + fl + ", but you can't adventure there right now.", "red");
 			return;
 		}
-		set_location(fl);
-		best_w = item_weight_for(evaluate(fl, mods.meat, mods.item));
-		mods = run_maximizer(build_expr(best_w, familiar_clause(best_w)));
-		best = evaluate(fl, mods.meat, mods.item);
-		found = true;
+		best = tune_for(evaluate(fl, mods.meat, mods.item));
 		if (best.problem != "") print("Careful at " + fl + ": " + best.problem + ".", "orange");
 	} else {
-		int tries = 0;
-		foreach i, e in ranked {
-			if (e.problem != "") continue;
-			if (tries >= 5) break;
-			tries += 1;
-			set_location(e.loc);
-			float w = item_weight_for(e);
-			mod_pair tuned = run_maximizer(build_expr(w, familiar_clause(w)));
-			loc_eval again = evaluate(e.loc, tuned.meat, tuned.item);
-			if (again.problem != "") {
-				print("With meat gear on, " + e.loc + " looks risky (" + again.problem + "). Trying the next zone.", "orange");
-				continue;
-			}
-			best = again;
-			best_w = w;
-			mods = tuned;
-			found = true;
-			break;
-		}
+		best = pick_best(ranked);
 	}
 
-	if (!found) {
+	if (best.loc == $location[none]) {
 		print("I couldn't find a zone you can farm safely with your current stats. Level up or boost your stats, "
 			+ "or loosen jmm_minHitChance / jmm_maxHpLossPct if you have strong combat tools.", "red");
+		show_opportunities(ranked, mods.meat, mods.item, 0.0);
 		if (REPORT_ONLY) set_location(start_location);
 		return;
 	}
 
-	show_unlock_hints(mods.meat, mods.item, best.total);
+	show_opportunities(ranked, best.meat_pct, best.item_pct, best.total);
 
-	// 4. Buffs.
-	string expr = build_expr(best_w, "");
+	// 4. Buffs and free daily boosts, before any adventuring.
+	string expr = build_expr(best.weight, "");
 	if (!REPORT_ONLY && BUFF_MODE != "none") {
-		print("Step 4: adding meat buffs (" + BUFF_MODE + ")...", "blue");
-		int n = apply_buffs(plan_buffs(expr, best, best_w, turns), mode == "run");
+		print("Step 4: adding meat buffs and free daily boosts (" + BUFF_MODE + ")...", "blue");
+		int n = apply_buffs(plan_buffs(expr, best, turns), mode == "run");
 		if (n > 0) {
-			mods.meat = numeric_modifier("Meat Drop");
-			mods.item = numeric_modifier("Item Drop");
-			best = evaluate(best.loc, mods.meat, mods.item);
+			loc_eval rescored = evaluate(best.loc, numeric_modifier("Meat Drop"), numeric_modifier("Item Drop"));
+			rescored.weight = best.weight;
+			best = rescored;
 		}
 	}
-	show_buff_plans(plan_buffs(expr, best, best_w, turns), mode == "run");
+	show_buff_plans(plan_buffs(expr, best, turns), mode == "run");
 
 	// Summary.
 	print_html("<b>Best spot: " + best.loc + "</b>, about <b>" + fmt0(best.total) + "</b> meat-equivalent per adventure ("
-		+ fmt0(best.meat) + " meat + " + fmt0(best.items) + " in drops) with +" + fmt1(mods.meat) + "% meat"
-		+ (best_w >= 0.01 ? " and +" + fmt1(mods.item) + "% item" : "") + ".");
+		+ fmt0(best.meat) + " meat + " + fmt0(best.items) + " in drops) with +" + fmt1(best.meat_pct) + "% meat"
+		+ (best.weight >= 0.01 ? " and +" + fmt1(best.item_pct) + "% item" : "") + ".");
 
 	if (REPORT_ONLY) {
 		set_location(start_location);
@@ -823,8 +1234,59 @@ void main(string ... args) {
 		return;
 	}
 	if (mode == "plan") {
-		print("You're geared up. Adventure at " + best.loc + " yourself, or run 'meatimizer 50' (any number, or 'all') to farm it.");
+		print("You're geared up. Adventure at " + best.loc + " yourself, or run 'meatimizer 50' (any number, or 'all') to farm.");
 		return;
 	}
-	farm(best, turns, expr, best_w);
+	farm(best, turns);
+}
+
+void main(string ... args) {
+	string cmd = "";
+	foreach i, a in args cmd = cmd + (cmd == "" ? "" : " ") + a;
+	cmd = jmm_trim(cmd).to_lower_case();
+
+	string mode = "plan";
+	int turns = 0;
+	if (cmd == "help" || cmd == "?") {
+		load_settings();
+		show_help();
+		return;
+	}
+	if (cmd == "log") {
+		load_settings();
+		show_log();
+		return;
+	}
+	if (cmd == "" || cmd == "plan") {
+		mode = "plan";
+	} else if ($strings[report, sim, check, dry] contains cmd) {
+		mode = "report";
+	} else if (cmd == "all") {
+		mode = "run";
+		turns = my_adventures();
+	} else if (is_integer(cmd)) {
+		turns = cmd.to_int();
+		mode = (turns > 0) ? "run" : "plan";
+	} else {
+		print("I don't understand '" + cmd + "'.", "red");
+		show_help();
+		return;
+	}
+
+	REPORT_ONLY = (mode == "report");
+	load_settings();
+
+	// Put back purchase settings if a previous run was cut off before it could.
+	if (get_property("jmm_guardActive") == "true") {
+		restore_spending_prefs();
+		print("Put back your purchase and recovery settings from a meatimizer run that was cut off.", "orange");
+	}
+
+	boolean guard = NO_SPEND && !REPORT_ONLY;
+	if (guard) suspend_spending_prefs();
+	try {
+		run_meatimizer(mode, turns);
+	} finally {
+		if (guard) restore_spending_prefs();
+	}
 }
