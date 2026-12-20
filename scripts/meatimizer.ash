@@ -52,6 +52,7 @@ int RECHECK_EVERY;          // adventures between zone re-checks
 float PIVOT_MARGIN;         // % better a zone must be before we switch to it
 string SELL_JUNK;           // aftercore, always, never
 boolean[string] KEEP_ITEMS; // never autosell these
+boolean AUTO_CHOICES;       // answer choice adventures that have no option set while farming
 
 boolean REPORT_ONLY = false;
 float[item] VALUE_CACHE;
@@ -129,6 +130,7 @@ void load_settings() {
 		SELL_JUNK = "aftercore";
 	}
 	KEEP_ITEMS = csv_set(jmm_get("keepItems", ""));
+	AUTO_CHOICES = jmm_bool("autoChoices", true);
 }
 
 void show_help() {
@@ -153,6 +155,8 @@ void show_help() {
 	print("  jmm_pivotMargin      % better a zone must be before switching to it (default 10)");
 	print("  jmm_sellJunk         aftercore | always | never: autosell junk drops after farming (default aftercore)");
 	print("  jmm_keepItems        comma-separated items never to autosell");
+	print("  jmm_autoChoices      true | false: while farming, answer choice adventures you haven't set an option");
+	print("                       for, picking meat, stats or skip (default true)");
 	print("  jmm_valueItems       true | false: count item drops at sale value (default true)");
 	print("  jmm_refreshPrices    true | false: look up stale mall prices for top zones (default true)");
 	print("  jmm_mallValueFactor  share of mall price you expect to get when selling (default 0.9)");
@@ -550,36 +554,126 @@ loc_eval pick_best(loc_eval[int] ranked) {
 }
 
 // ------------------------------------------------------------------
-// No-spend mode
+// Choice adventures
 // ------------------------------------------------------------------
-// KoLmafia's own HP/MP recovery buys restoratives only through the autoSatisfyWithNPCs
-// and autoSatisfyWithMall settings, and a recovery script can buy on its own. While
-// meatimizer runs in no-spend mode those are switched off; they're put back afterwards,
-// and on the next run if KoLmafia was closed mid-run.
+// When a choice adventure comes up that has no option set (KoLmafia leaves most quest
+// zones' choices on "manual control", including the Castle in the Clouds, the Hidden
+// City and the Neverending Party), KoLmafia aborts, and that ends any running script.
+// While farming, meatimizer points KoLmafia's choiceAdventureScript setting at
+// jmm_choice_hook below, which answers those choices first. Choices you have set an
+// option for are left to KoLmafia as usual.
+//
+// KoLmafia calls the hook without running this script's setup, so the hook and the
+// functions it uses must not rely on global variables.
 
-boolean[string] GUARDED_PREFS = $strings[autoSatisfyWithMall, autoSatisfyWithNPCs, recoveryScript];
+string CHOICE_HOOK = "jmm_choice_hook@meatimizer.ash";
 
-void restore_spending_prefs() {
+// Choices whose spoilers don't say enough for the general rules below.
+int jmm_known_choice(int choice) {
+	if (choice == 675) return 3;   // Castle Top Floor (Goth): 3 thin black candles
+	if (choice == 676) return 4;   // Castle Top Floor (Raver): go on to the Punk Rock Giant, who pays 500 meat
+	if (choice == 677) return 3;   // Castle Top Floor (Steampunk): brass gear
+	return 0;
+}
+
+// Pick an option that costs nothing: meat, then stats, then a heal, then a plain skip.
+// Options that start a fight, spend or give something up, or need an item or outfit are never picked.
+int jmm_pick_choice(string[int] options) {
+	string[int] risky_words = split_string(" fight| lose| lost| pay| cost| spend| use | give| trade| sell| remove| boss| with | wearing| if you have| requires", "\\|");
+	int best = 0;
+	int best_rank = 0;
+	foreach n, text in options {
+		string t = " " + text.to_lower_case() + " ";
+		foreach punct in $strings[(, ), \,, ;, :] t = replace_string(t, punct, " ");
+		boolean risky = false;
+		foreach i, w in risky_words {
+			if (t.contains_text(w)) risky = true;
+		}
+		if (risky) continue;
+		int rank = 0;
+		if (t.contains_text(" meat")) rank = 4;
+		else if (t.contains_text("stats") || t.contains_text("substats")) rank = 3;
+		else if (t.contains_text(" restore") || t.contains_text(" heal")) rank = 2;
+		else if (t.contains_text("skip adventure") && !t.contains_text("then skip") && !t.contains_text("otherwise skip")) rank = 1;
+		if (rank > best_rank) {
+			best = n;
+			best_rank = rank;
+		}
+	}
+	return best;
+}
+
+void jmm_choice_hook(int choice, string page) {
+	// Only while meatimizer is farming. The turn limit keeps this from acting after a
+	// run that was cut off, until the next run puts your setting back.
+	if (get_property("jmm_guardActive") != "true") return;
+	string hook_until = get_property("jmm_choiceHookUntil");
+	if (!is_integer(hook_until) || my_turncount() > hook_until.to_int()) return;
+	// Leave choices you've set an option for to KoLmafia.
+	string pref = get_property("choiceAdventure" + choice);
+	if (pref != "" && pref != "0") return;
+
+	string[int] options = available_choice_options(true);
+	int pick = jmm_known_choice(choice);
+	if (pick == 0 || !(options contains pick)) pick = jmm_pick_choice(options);
+	if (pick == 0) {
+		set_property("jmm_unhandledChoice", choice);
+		return;
+	}
+	print("Choice adventure #" + choice + " has no option set, so meatimizer picked: " + options[pick], "gray");
+	buffer result = run_choice(pick);
+}
+
+// ------------------------------------------------------------------
+// Settings meatimizer changes while it runs
+// ------------------------------------------------------------------
+// No-spend mode: KoLmafia's own HP/MP recovery buys restoratives only through the
+// autoSatisfyWithNPCs and autoSatisfyWithMall settings, and a recovery script can buy
+// on its own, so those are switched off. Farming: choiceAdventureScript points at the
+// hook above. Everything is put back afterwards, and on the next run if KoLmafia was
+// closed or the script was stopped before it could.
+
+boolean[string] GUARDED_PREFS = $strings[autoSatisfyWithMall, autoSatisfyWithNPCs, recoveryScript, choiceAdventureScript];
+
+void restore_prefs() {
 	if (get_property("jmm_guardActive") != "true") return;
 	foreach p in GUARDED_PREFS {
 		string saved = get_property("jmm_saved_" + p);
 		if (saved.starts_with("v:")) set_property(p, substring(saved, 2));
 		set_property("jmm_saved_" + p, "");
 	}
+	set_property("jmm_choiceHookUntil", "");
 	set_property("jmm_guardActive", "");
 }
 
-void suspend_spending_prefs() {
-	if (get_property("jmm_guardActive") == "true") return;
-	foreach p in GUARDED_PREFS set_property("jmm_saved_" + p, "v:" + get_property(p));
-	set_property("jmm_guardActive", "true");
-	set_property("autoSatisfyWithMall", "false");
-	set_property("autoSatisfyWithNPCs", "false");
-	string rs = get_property("recoveryScript");
-	if (rs != "") {
-		print("No-spend mode: pausing your recovery script (" + rs + ") while meatimizer runs, since it may buy restoratives. "
-			+ "KoLmafia's built-in recovery will heal you with what you have.", "gray");
-		set_property("recoveryScript", "");
+void guard_prefs(boolean no_spend, boolean answer_choices, int turns) {
+	if (!no_spend && !answer_choices) return;
+	if (get_property("jmm_guardActive") != "true") {
+		foreach p in GUARDED_PREFS {
+			string v = get_property(p);
+			if (p == "choiceAdventureScript" && v == CHOICE_HOOK) v = "";
+			set_property("jmm_saved_" + p, "v:" + v);
+		}
+		set_property("jmm_guardActive", "true");
+	}
+	if (no_spend) {
+		set_property("autoSatisfyWithMall", "false");
+		set_property("autoSatisfyWithNPCs", "false");
+		string rs = get_property("recoveryScript");
+		if (rs != "") {
+			print("No-spend mode: pausing your recovery script (" + rs + ") while meatimizer runs, since it may buy restoratives. "
+				+ "KoLmafia's built-in recovery will heal you with what you have.", "gray");
+			set_property("recoveryScript", "");
+		}
+	}
+	if (answer_choices) {
+		string cs = get_property("choiceAdventureScript");
+		if (cs != "" && cs != CHOICE_HOOK) {
+			print("You have a choice adventure script (" + cs + "), so meatimizer leaves choice adventures to it.", "gray");
+		} else {
+			set_property("choiceAdventureScript", CHOICE_HOOK);
+			set_property("jmm_choiceHookUntil", my_turncount() + turns + 10);
+		}
 	}
 }
 
@@ -1059,6 +1153,19 @@ int turns_until_rebuff(int cap) {
 	return max(1, s);
 }
 
+void explain_cutoff() {
+	string c = get_property("jmm_unhandledChoice");
+	if (c != "") {
+		print("The run stopped at choice adventure #" + c + ", which has no option set and no option meatimizer "
+			+ "could safely pick. Finish it in the relay browser (or type 'choice' in the gCLI to see the options, "
+			+ "then 'choice N'). To have it answered next time, pick an option for it in KoLmafia's Choice Advs "
+			+ "settings or type 'set choiceAdventure" + c + " = N', or keep meatimizer out of this zone with jmm_exclude.", "red");
+	} else {
+		print("The run was cut off before it finished (see KoLmafia's message above).", "red");
+	}
+	print("Junk drops weren't sold, since the run didn't finish.", "gray");
+}
+
 void farm(loc_eval start, int turns) {
 	int[item] run_start_inv = get_inventory();
 	clear(SEGMENTS);
@@ -1071,85 +1178,93 @@ void farm(loc_eval start, int turns) {
 	boolean warned_risky = false;
 	print("Farming for " + turns + " adventure(s), starting at " + cur.loc + "...", "blue");
 	segment_begin(cur.loc);
+	set_property("jmm_unhandledChoice", "");
 
-	while (spent < turns) {
-		if (my_adventures() <= 0) {
-			print("Out of adventures.");
-			break;
-		}
-		if (my_inebriety() > inebriety_limit()) {
-			print("You're overdrunk; stopping.", "red");
-			break;
-		}
-		if (have_effect($effect[Beaten Up]) > 0) {
-			print("You got Beaten Up; stopping so you can recover. Try raising your stats or a safer zone.", "red");
-			break;
-		}
-
-		boolean leveled = my_level() != last_level;
-		if (can_pivot && (leveled || spent - last_check >= RECHECK_EVERY || !can_adventure(cur.loc))) {
-			if (leveled) print("Level " + my_level() + "! Re-checking zones...", "blue");
-			last_check = spent;
-			last_level = my_level();
-			loc_eval next = consider_pivot(cur);
-			if (next.loc == $location[none]) {
-				print("You can't adventure at " + cur.loc + " any more, and no other zone looks safe. Stopping.", "red");
+	// If KoLmafia aborts mid-run (a choice it won't automate, or you press Stop), the
+	// script ends at once, but the finally block still runs: the summary and log are kept.
+	boolean finished = false;
+	try {
+		while (spent < turns) {
+			if (my_adventures() <= 0) {
+				print("Out of adventures.");
 				break;
 			}
-			if (next.loc != cur.loc) {
-				segment_end();
-				segment_begin(next.loc);
-				if (BUFF_MODE != "none") apply_buffs(plan_buffs(build_expr(next.weight, ""), next, turns - spent), true);
-			} else if (next.problem != "" && !warned_risky) {
-				print("Heads up: " + cur.loc + " now looks risky (" + next.problem + "), and nothing better is safe. Carrying on.", "orange");
-				warned_risky = true;
-			}
-			cur = next;
-		} else if (!can_adventure(cur.loc)) {
-			print("You can't adventure at " + cur.loc + " any more. Stopping.", "red");
-			break;
-		}
-
-		if (BUFF_MODE != "none" && needs_rebuff()) {
-			effect[int] expired;
-			foreach e in TRACKED {
-				if (have_effect(e) <= 0) expired[count(expired)] = e;
-			}
-			foreach i, e in expired remove TRACKED[e];
-			apply_buffs(plan_buffs(build_expr(cur.weight, ""), cur, turns - spent), true);
-		}
-
-		int chunk = min(turns - spent, turns_until_rebuff(10));
-		if (can_pivot) chunk = min(chunk, max(1, RECHECK_EVERY - (spent - last_check)));
-		int before = my_turncount();
-		int meat_before = my_meat();
-		boolean ok = adventure(chunk, cur.loc);
-		int used = my_turncount() - before;
-		spent += used;
-		if (NO_SPEND && my_meat() < meat_before) {
-			print("No-spend mode: your meat went down by " + fmt0(meat_before - my_meat()) + " over the last "
-				+ used + " adventure(s), so something was bought. Stopping. Check your HP/MP recovery settings.", "red");
-			break;
-		}
-		if (!ok) {
-			print("KoLmafia stopped adventuring (a choice it couldn't handle, a fight it couldn't finish, or a recovery problem). Check the session log.", "red");
-			break;
-		}
-		if (used == 0) {
-			stalls += 1;
-			if (stalls >= 3) {
-				print("No adventures are being used; stopping so we don't loop.", "red");
+			if (my_inebriety() > inebriety_limit()) {
+				print("You're overdrunk; stopping.", "red");
 				break;
 			}
-		} else {
-			stalls = 0;
+			if (have_effect($effect[Beaten Up]) > 0) {
+				print("You got Beaten Up; stopping so you can recover. Try raising your stats or a safer zone.", "red");
+				break;
+			}
+	
+			boolean leveled = my_level() != last_level;
+			if (can_pivot && (leveled || spent - last_check >= RECHECK_EVERY || !can_adventure(cur.loc))) {
+				if (leveled) print("Level " + my_level() + "! Re-checking zones...", "blue");
+				last_check = spent;
+				last_level = my_level();
+				loc_eval next = consider_pivot(cur);
+				if (next.loc == $location[none]) {
+					print("You can't adventure at " + cur.loc + " any more, and no other zone looks safe. Stopping.", "red");
+					break;
+				}
+				if (next.loc != cur.loc) {
+					segment_end();
+					segment_begin(next.loc);
+					if (BUFF_MODE != "none") apply_buffs(plan_buffs(build_expr(next.weight, ""), next, turns - spent), true);
+				} else if (next.problem != "" && !warned_risky) {
+					print("Heads up: " + cur.loc + " now looks risky (" + next.problem + "), and nothing better is safe. Carrying on.", "orange");
+					warned_risky = true;
+				}
+				cur = next;
+			} else if (!can_adventure(cur.loc)) {
+				print("You can't adventure at " + cur.loc + " any more. Stopping.", "red");
+				break;
+			}
+	
+			if (BUFF_MODE != "none" && needs_rebuff()) {
+				effect[int] expired;
+				foreach e in TRACKED {
+					if (have_effect(e) <= 0) expired[count(expired)] = e;
+				}
+				foreach i, e in expired remove TRACKED[e];
+				apply_buffs(plan_buffs(build_expr(cur.weight, ""), cur, turns - spent), true);
+			}
+	
+			int chunk = min(turns - spent, turns_until_rebuff(10));
+			if (can_pivot) chunk = min(chunk, max(1, RECHECK_EVERY - (spent - last_check)));
+			int before = my_turncount();
+			int meat_before = my_meat();
+			boolean ok = adventure(chunk, cur.loc);
+			int used = my_turncount() - before;
+			spent += used;
+			if (NO_SPEND && my_meat() < meat_before) {
+				print("No-spend mode: your meat went down by " + fmt0(meat_before - my_meat()) + " over the last "
+					+ used + " adventure(s), so something was bought. Stopping. Check your HP/MP recovery settings.", "red");
+				break;
+			}
+			if (!ok) {
+				print("KoLmafia stopped adventuring (a choice it couldn't handle, a fight it couldn't finish, or a recovery problem). Check the session log.", "red");
+				break;
+			}
+			if (used == 0) {
+				stalls += 1;
+				if (stalls >= 3) {
+					print("No adventures are being used; stopping so we don't loop.", "red");
+					break;
+				}
+			} else {
+				stalls = 0;
+			}
 		}
+		finished = true;
+	} finally {
+		segment_end();
+		show_run_summary();
+		save_log();
+		if (!finished) explain_cutoff();
 	}
-
-	segment_end();
-	show_run_summary();
 	sell_junk(run_start_inv);
-	save_log();
 }
 
 // ------------------------------------------------------------------
@@ -1276,17 +1391,16 @@ void main(string ... args) {
 	REPORT_ONLY = (mode == "report");
 	load_settings();
 
-	// Put back purchase settings if a previous run was cut off before it could.
+	// Put back settings from a previous run that was cut off before it could.
 	if (get_property("jmm_guardActive") == "true") {
-		restore_spending_prefs();
-		print("Put back your purchase and recovery settings from a meatimizer run that was cut off.", "orange");
+		restore_prefs();
+		print("Put back your purchase, recovery and choice adventure settings from a meatimizer run that was cut off.", "orange");
 	}
 
-	boolean guard = NO_SPEND && !REPORT_ONLY;
-	if (guard) suspend_spending_prefs();
+	guard_prefs(NO_SPEND && !REPORT_ONLY, AUTO_CHOICES && mode == "run", turns);
 	try {
 		run_meatimizer(mode, turns);
 	} finally {
-		if (guard) restore_spending_prefs();
+		restore_prefs();
 	}
 }

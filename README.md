@@ -40,7 +40,7 @@ Type these in the gCLI:
 
 Fights use your normal KoLmafia combat setup (custom combat script or auto-attack) and its built-in HP/MP recovery, the same as if you'd pressed Adventure yourself.
 
-Farming stops when you get Beaten Up, run out of adventures, become overdrunk, KoLmafia can't continue (for example a choice adventure it can't handle), your meat goes down in no-spend mode, or no safe zone is left.
+Farming stops when you get Beaten Up, run out of adventures, become overdrunk, KoLmafia can't continue (for example a choice adventure nobody could answer), your meat goes down in no-spend mode, or no safe zone is left. However a run ends, even if KoLmafia aborts it, you still get the per-zone summary and the run is saved to the log.
 
 ## Settings
 
@@ -56,6 +56,7 @@ Set these with `set jmm_NAME = VALUE` in the gCLI. To go back to the default, se
 | `jmm_pivotMargin` | `10` | How much better (%) a zone must be before switching to it. |
 | `jmm_sellJunk` | `aftercore` | `aftercore`, `always` or `never`: autosell junk drops after farming. |
 | `jmm_keepItems` | *(empty)* | Comma-separated items never to autosell. |
+| `jmm_autoChoices` | `true` | While farming, answer choice adventures you haven't set an option for (see below). |
 | `jmm_valueItems` | `true` | Count item drops at their sale value when ranking zones. |
 | `jmm_refreshPrices` | `true` | Look up mall prices that are missing or older than 14 days for the top zones' drops. The first run can take a little while. |
 | `jmm_mallValueFactor` | `0.9` | Share of the mall price you expect to get when you sell. Items that only sell at the mall minimum are counted at autosell. |
@@ -87,6 +88,20 @@ While farming, meatimizer re-ranks every zone you can reach with your current ge
 
 Most new zones open through quests, which meatimizer doesn't do. While farming, new zones usually become farmable because your stats grow. Zones you open some other way during the run (for example with a day pass) are picked up at the next re-check.
 
+## Choice adventures
+
+KoLmafia leaves the choice adventures in many quest zones on "manual control" by default, including the Castle in the Clouds, the Hidden City and the Neverending Party. When one comes up, KoLmafia aborts, and that ends any script that's running.
+
+While farming, meatimizer answers those choices itself. It temporarily points KoLmafia's `choiceAdventureScript` setting at a small handler inside meatimizer, and puts your setting back afterwards. The handler:
+
+- only acts on choices you haven't set an option for. Anything you've set in KoLmafia's Choice Advs settings is used as usual.
+- picks an option that costs nothing, using KoLmafia's descriptions of the options: meat first, then stats, then a heal, then skipping the adventure.
+- never picks an option that starts a fight, spends or gives up something, or needs an item or outfit.
+- on the Castle's Top Floor, takes the free item (thin black candles, brass gear) or heads to the Punk Rock Giant, who pays 500 meat.
+- leaves alone any choice adventure script of your own. If you have one, meatimizer doesn't replace it.
+
+If no option is safe (for example the Neverending Party's opening choice, which asks whether to take on a party quest), the run stops. The message names the choice and how to set an option for it. Finish that adventure in the relay browser, or type `choice` in the gCLI to see the options and `choice N` to pick one. To have it answered next time, set an option in KoLmafia's Choice Advs settings or type `set choiceAdventureNNN = N`. Set `jmm_autoChoices = false` to turn the handler off.
+
 ## Daily freebies
 
 The free daily boosts it runs are ones KoLmafia's maximizer suggests for +meat (or +item, where drops matter). They're used only if you have the means (the item, the clan VIP access, the completed quest) and a use left today: the Island Arena concert, the clan fortune teller, Source Terminal enhances, the VIP jukebox, pool table and photo booth, the SongBoom boombox, the Beach Comb, and similar. Boosts that cost something (Asdon Martin fuel, demon summoning, Cargo Cultist Shorts pockets, wishes, food, booze or spleen) are only listed, never used.
@@ -116,5 +131,6 @@ Use `jmm_allow` to override any of these, or `jmm_location` to farm a specific z
 
 - The safety check is an estimate based on KoLmafia's hit and damage formulas. A strong combat script can farm tougher zones than it allows, and a weak one may struggle in zones it allows. Tune it with `jmm_minHitChance` and `jmm_maxHpLossPct`.
 - The stat targets in the opportunity map are estimates from the same formulas.
+- The choice adventure handler reads KoLmafia's option descriptions. A choice KoLmafia has no description for is never answered automatically, and stops the run.
 - Meat from non-combat adventures, from free fights, and from copying high-meat monsters isn't modeled.
 - Meat totals count meat in hand. Drop values are estimates until you sell.
